@@ -1,4 +1,6 @@
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from itertools import chain, islice
 from queue import Empty, SimpleQueue
 from time import monotonic
 from typing import Any
@@ -77,21 +79,54 @@ class Client:
     ) -> list[Proxy]:
         """Return matching candidates ranked by source metadata."""
         filters = self._filters(country, protocol)
-        return self._pool.ranked(self._pool.snapshot(filters, Deadline.after(self._source_timeout)))
+        proxies, _ = self._pool.snapshot(filters, Deadline.after(self._source_timeout))
+        return self._pool.ranked(proxies)
 
-    def _probe(self, url: str, proxy: Proxy, deadline: Deadline, options: dict[str, Any]) -> None:
+    def _proxy_lists(
+        self, filters: Filters, origin: Origin, deadline: Deadline, *, preflight: bool, force: bool
+    ) -> Iterator[list[Proxy]]:
+        generation = None
+        for _ in range(2 if force else 1):
+            snapshot, generation = self._pool.snapshot(filters, deadline, refresh_after=generation)
+            proxies = self._pool.ranked(
+                snapshot, origin, prefer_measured=not preflight, untried_only=force
+            )
+            if proxies:
+                yield proxies
+            if not deadline.remaining():
+                break
+        if not proxies:
+            eligibility = "untried" if force else "eligible"
+            raise NoProxyAvailable(
+                f"No {eligibility} proxy for country={filters.country!r}, protocol={filters.protocol!r}"
+            )
+
+    def _probe(
+        self, url: str, proxy: Proxy, deadline: Deadline, options: dict[str, Any], *, force: bool
+    ) -> bool:
         remaining = deadline.remaining()
         if not remaining:
             raise _transport.ProxyTransportError("Proxy preflight exceeded its time budget")
+        if not self._pool.start_attempt(proxy, untried_only=force):
+            return False
         with _transport.send(
             self._preflight_method, url, proxy, min(remaining, self._attempt_timeout), options
         ) as response:
             status = response.status_code
         if not (200 <= status < 400 or status in (401, 404, 405)):
             raise _transport.ProxyTransportError(f"Proxy preflight returned HTTP {status}")
+        return True
 
     def _select_proxy(
-        self, url: str, proxies: list[Proxy], origin: Origin, deadline: Deadline, options: dict[str, Any]
+        self,
+        url: str,
+        proxy_lists: Iterator[list[Proxy]],
+        origin: Origin,
+        deadline: Deadline,
+        options: dict[str, Any],
+        *,
+        max_attempts: int,
+        force: bool,
     ) -> tuple[Proxy, int]:
         parsed = urlsplit(url)
         probe_url = parsed._replace(query="", fragment="").geturl()
@@ -103,17 +138,24 @@ class Client:
         }
         attempts = 0
         last_error: Exception | None = None
-        completed: SimpleQueue[Future[None]] = SimpleQueue()
-        batch_size = min(self._preflight_concurrency, len(proxies))
+        completed: SimpleQueue[Future[bool]] = SimpleQueue()
+        candidates: Iterator[Proxy] = iter(())
+        batch_size = min(self._preflight_concurrency, max_attempts)
         executor = ThreadPoolExecutor(max_workers=batch_size)
         try:
-            for start in range(0, len(proxies), batch_size):
-                if not deadline.remaining():
-                    break
-                batch = proxies[start:start + batch_size]
+            while attempts < max_attempts and deadline.remaining():
+                batch = list(islice(candidates, min(batch_size, max_attempts - attempts)))
+                if not batch:
+                    proxies = next(proxy_lists, None)
+                    if proxies is None:
+                        break
+                    candidates = iter(proxies)
+                    continue
                 probes = {}
                 for proxy in batch:
-                    future = executor.submit(self._probe, probe_url, proxy, deadline, probe_options)
+                    future = executor.submit(
+                        self._probe, probe_url, proxy, deadline, probe_options, force=force
+                    )
                     probes[future] = proxy
                     future.add_done_callback(completed.put)
                 attempts += len(probes)
@@ -121,17 +163,21 @@ class Client:
                     future = completed.get(timeout=deadline.remaining())
                     proxy = probes[future]
                     try:
-                        future.result()
+                        passed = future.result()
                     except (_transport.ProxyTransportError, requests.exceptions.SSLError) as exc:
                         self._pool.record(origin, proxy, None)
                         last_error = exc
                         continue
-                    return proxy, attempts
+                    if passed:
+                        return proxy, attempts
+                    attempts -= 1
         except Empty as exc:
             last_error = exc
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
+        if force and not attempts and deadline.remaining():
+            raise NoProxyAvailable("No untried proxy is available")
         message = (
             "Proxy request exceeded its time budget during preflight"
             if not deadline.remaining()
@@ -150,6 +196,7 @@ class Client:
         max_attempts: int | None = None,
         retry_unsafe: bool = False,
         preflight: bool = False,
+        force: bool = False,
         **options: Any,
     ) -> requests.Response:
         """Send a buffered request through one or more eligible proxies.
@@ -159,6 +206,11 @@ class Client:
         through the first passing proxy.
         Accept 2xx, 3xx, 401, 404 and 405 from the probe. Both operations share
         the timeout, and max_attempts limits the number of candidates probed.
+
+        With force enabled, only consider proxy URLs this client has never
+        used for a request or preflight probe. Refresh an exhausted list once
+        within the request budget. Raise NoProxyAvailable if the refresh
+        yields no eligible candidates.
         """
         if max_attempts is None:
             max_attempts = self._preflight_max_attempts if preflight else 3
@@ -189,22 +241,23 @@ class Client:
         if not preflight and (not replayable or (method not in _SAFE_METHODS and not retry_unsafe)):
             max_attempts = 1
 
-        proxies = self._pool.ranked(self._pool.snapshot(filters, deadline), origin, prefer_measured=not preflight)
-        if not proxies:
-            raise NoProxyAvailable(
-                f"No eligible proxy for country={filters.country!r}, protocol={filters.protocol!r}"
-            )
+        proxy_lists = self._proxy_lists(filters, origin, deadline, preflight=preflight, force=force)
         attempts = 0
-        proxies = proxies[:max_attempts]
         if preflight:
-            selected, attempts = self._select_proxy(url, proxies, origin, deadline, options)
-            proxies = [selected]
+            selected, attempts = self._select_proxy(
+                url, proxy_lists, origin, deadline, options, max_attempts=max_attempts, force=force
+            )
+            proxies = iter((selected,))
+        else:
+            proxies = chain.from_iterable(proxy_lists)
         last_error: Exception | None = None
         for proxy in proxies:
             remaining = deadline.remaining()
             if not remaining:
                 break
             if not preflight:
+                if not self._pool.start_attempt(proxy, untried_only=force):
+                    continue
                 attempts += 1
             started = monotonic()
             try:
@@ -214,6 +267,8 @@ class Client:
             except _transport.ProxyTransportError as exc:
                 self._pool.record(origin, proxy, None)
                 last_error = exc
+                if attempts == max_attempts:
+                    break
                 continue
             self._pool.record(origin, proxy, monotonic() - started)
             if deadline.remaining():
@@ -222,6 +277,8 @@ class Client:
             break
         if not deadline.remaining():
             message = "Proxy request exceeded its time budget"
+        elif force and not attempts:
+            raise NoProxyAvailable("No untried proxy is available")
         elif preflight:
             message = "Proxy request failed after preflight and was not retried"
         else:

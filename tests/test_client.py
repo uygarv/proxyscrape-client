@@ -56,6 +56,110 @@ class ClientTests(unittest.TestCase):
 
     @patch("proxyscrape_client.client._transport.send")
     @patch("proxyscrape_client.client.ProxyScrapeSource")
+    def test_force_excludes_failed_and_successful_proxies_across_targets(self, source, send):
+        failed, working, fresh = (candidate(8001, 99), candidate(8002, 95), candidate(8003, 90))
+        source.return_value.fetch.return_value = (failed, working, fresh)
+        send.side_effect = [ProxyTransportError("offline"), Response(), Response(), Response()]
+
+        with Client() as client:
+            client.get("https://example.test/")
+            client.get("https://another.test/", country="TR", force=True, max_attempts=1)
+            with self.assertRaisesRegex(NoProxyAvailable, "No untried proxy"):
+                client.get("https://another.test/", force=True)
+            client.get("https://example.test/")
+
+        self.assertEqual(source.return_value.fetch.call_count, 3)
+        self.assertEqual([call.args[2] for call in send.call_args_list], [failed, working, fresh, working])
+
+    @patch("proxyscrape_client.client._transport.send")
+    @patch("proxyscrape_client.client.ProxyScrapeSource")
+    def test_force_refreshes_and_uses_only_untried_candidates(self, source, send):
+        used, fresh = candidate(8001, 99), candidate(8002, 90)
+        fetch = source.return_value.fetch
+        url = "https://example.test/"
+
+        def respond(*_):
+            response = Response()
+            response.status_code = 200
+            response._content_consumed = True
+            return response
+
+        send.side_effect = respond
+        for preflight in (False, True):
+            with self.subTest(preflight=preflight), Client(country="TR", protocol="http") as client:
+                fetch.reset_mock()
+                send.reset_mock()
+                fetch.side_effect = [(used,), (used, fresh), (used, fresh)]
+                client.get(url, force=True)
+                fetch.assert_called_once()
+                client.get(url, force=True, preflight=preflight, max_attempts=1)
+                self.assertEqual(fetch.call_count, 2)
+                with self.assertRaises(NoProxyAvailable):
+                    client.get(url, force=True, preflight=preflight)
+                self.assertEqual(fetch.call_count, 3)
+                filters = fetch.call_args_list[0].args[0]
+                self.assertEqual((filters.country, filters.protocol), ("tr", "http"))
+                self.assertTrue(all(call.args[0] == filters for call in fetch.call_args_list))
+                expected = [("GET", used), ("HEAD", fresh), ("GET", fresh)] if preflight else [
+                    ("GET", used), ("GET", fresh),
+                ]
+                self.assertEqual([(call.args[0], call.args[2]) for call in send.call_args_list], expected)
+
+    @patch("proxyscrape_client.client._transport.send")
+    @patch("proxyscrape_client.client.ProxyScrapeSource")
+    def test_force_refreshes_after_a_failure_within_the_same_attempt_budget(self, source, send):
+        failed, fresh = candidate(8001, 99), candidate(8002, 90)
+        fetch = source.return_value.fetch
+        fetch.side_effect = [(failed,), (failed, fresh)]
+        send.side_effect = [ProxyTransportError("offline"), ProxyTransportError("offline")]
+        with Client() as client:
+            with self.assertRaises(ProxyRequestError) as failure:
+                client.get("https://example.test/", force=True, max_attempts=2)
+
+        self.assertEqual(failure.exception.attempts, 2)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual([call.args[2] for call in send.call_args_list], [failed, fresh])
+
+    @patch("proxyscrape_client.client._transport.send")
+    @patch("proxyscrape_client.client.ProxyScrapeSource")
+    def test_concurrent_forced_requests_try_distinct_proxies(self, source, send):
+        first, second = candidate(8001, 99), candidate(8002, 90)
+        source.return_value.fetch.return_value = (first, second)
+
+        def respond(*_):
+            response = Response()
+            response.status_code = 200
+            response._content_consumed = True
+            return response
+
+        send.side_effect = respond
+        for preflight in (False, True):
+            with self.subTest(preflight=preflight), Client() as client:
+                ranked = client._pool.ranked
+                both_ranked = Barrier(2)
+
+                def rank_together(*args, **kwargs):
+                    proxies = ranked(*args, **kwargs)
+                    both_ranked.wait(2)
+                    return proxies
+
+                send.reset_mock()
+                with patch.object(client._pool, "ranked", side_effect=rank_together):
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        requests = [
+                            executor.submit(
+                                client.get, "https://example.test/", force=True,
+                                preflight=preflight, max_attempts=1,
+                            )
+                            for _ in range(2)
+                        ]
+                        for request in requests:
+                            self.assertEqual(request.result(2).status_code, 200)
+                used_proxies = [call.args[2] for call in send.call_args_list if call.args[0] == "GET"]
+                self.assertCountEqual(used_proxies, [first, second])
+
+    @patch("proxyscrape_client.client._transport.send")
+    @patch("proxyscrape_client.client.ProxyScrapeSource")
     def test_attempt_limits_and_unsafe_opt_in(self, source, send):
         source.return_value.fetch.return_value = (candidate(8001, 99), candidate(8002, 90))
         send.side_effect = ProxyTransportError("failed")
@@ -148,6 +252,38 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
         self.assertCountEqual([call.args[2] for call in send.call_args_list[:3]], (first, winner, third))
         self.assertEqual([(call.args[0], call.args[2]) for call in send.call_args_list[3:]], [("POST", winner)])
+
+    @patch("proxyscrape_client.client._transport.send")
+    @patch("proxyscrape_client.client.ProxyScrapeSource")
+    def test_forced_preflight_skips_probes_still_in_flight_from_an_earlier_request(self, source, send):
+        winner, slower, fresh = (candidate(8001, 99), candidate(8002, 95), candidate(8003, 90))
+        source.return_value.fetch.return_value = (winner, slower, fresh)
+        slower_started = Event()
+        release_slower = Event()
+
+        def respond(method, url, proxy, timeout, options):
+            if method == "HEAD" and proxy == winner:
+                self.assertTrue(slower_started.wait(2))
+            if method == "HEAD" and proxy == slower:
+                slower_started.set()
+                self.assertTrue(release_slower.wait(2))
+            response = Response()
+            response.status_code = 200
+            response._content_consumed = True
+            return response
+
+        send.side_effect = respond
+        url = "https://example.test/"
+        with Client(preflight_concurrency=2) as client:
+            try:
+                client.post(url, preflight=True)
+                client.post(url, preflight=True, force=True)
+            finally:
+                release_slower.set()
+
+        calls = [(call.args[0], call.args[2]) for call in send.call_args_list]
+        self.assertCountEqual(calls[:2], [("HEAD", winner), ("HEAD", slower)])
+        self.assertEqual(calls[2:], [("POST", winner), ("HEAD", fresh), ("POST", fresh)])
 
     @patch("proxyscrape_client.client._transport.send", side_effect=ProxyTransportError("offline"))
     @patch("proxyscrape_client.client.ProxyScrapeSource")

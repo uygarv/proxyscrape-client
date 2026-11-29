@@ -50,6 +50,8 @@ Retries depend on the method:
 
 You can change the number of tries per call with `max_attempts`.
 
+Pass `force=True` to restrict a request to proxy URLs this client has never tried, including in preflight. For example, `client.get(url, force=True)` uses the usual ranking and retry rules among those candidates. If the list is exhausted, the client refreshes it once within the request budget. If the refreshed list has no untried candidates, the call raises `NoProxyAvailable`.
+
 ### Errors
 
 Everything the library raises on purpose inherits from `ProxyScrapeError`, so you can catch the class to cover.

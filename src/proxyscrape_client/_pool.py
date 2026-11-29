@@ -17,6 +17,7 @@ class _Snapshot:
     updated_at: float = float("-inf")
     next_refresh: float = 0
     error: ProxySourceError | None = None
+    generation: int = 0
 
 
 @dataclass
@@ -44,8 +45,11 @@ class ProxyPool:
         self._worker: Thread | None = None
         self._snapshots: dict[Filters, _Snapshot] = {}
         self._health: OrderedDict[tuple[Origin, str], _Health] = OrderedDict()
+        self._attempted: set[str] = set()
 
-    def snapshot(self, filters: Filters, deadline: Deadline) -> tuple[Proxy, ...]:
+    def snapshot(
+        self, filters: Filters, deadline: Deadline, *, refresh_after: int | None = None
+    ) -> tuple[tuple[Proxy, ...], int]:
         with self._lock:
             if self._stop.is_set():
                 raise RuntimeError("ProxyScrape client is closed")
@@ -55,18 +59,21 @@ class ProxyPool:
             if self._worker is None:
                 self._worker = Thread(target=self._run, name="proxyscrape-refresh", daemon=True)
                 self._worker.start()
-        return self._refresh(filters, snapshot, deadline)
+        return self._refresh(filters, snapshot, deadline, refresh_after=refresh_after)
 
     def _refresh(
-        self, filters: Filters, snapshot: _Snapshot, deadline: Deadline
-    ) -> tuple[Proxy, ...]:
+        self, filters: Filters, snapshot: _Snapshot, deadline: Deadline, *, refresh_after: int | None = None
+    ) -> tuple[tuple[Proxy, ...], int]:
         remaining = deadline.remaining()
         if not remaining or not snapshot.lock.acquire(timeout=remaining):
             raise ProxySourceError("Timed out waiting for a ProxyScrape snapshot")
         try:
             now = monotonic()
-            if now >= snapshot.next_refresh:
+            # Reuse any refresh completed since the caller read its exhausted list.
+            refresh_due = now >= snapshot.next_refresh if refresh_after is None else refresh_after == snapshot.generation
+            if refresh_due:
                 source_deadline = Deadline(min(deadline.expires_at, now + self._source_timeout))
+                snapshot.generation += 1
                 try:
                     proxies = self._source.fetch(filters, source_deadline)
                 except ProxySourceError as exc:
@@ -78,10 +85,16 @@ class ProxyPool:
                     snapshot.next_refresh = snapshot.updated_at + self._refresh_interval
                     snapshot.error = None
 
-            if snapshot.error is not None and monotonic() - snapshot.updated_at >= self._max_stale:
-                message = "No current ProxyScrape snapshot for the requested filters"
+            if snapshot.error is not None and (
+                refresh_after is not None or monotonic() - snapshot.updated_at >= self._max_stale
+            ):
+                message = (
+                    "Could not refresh the exhausted ProxyScrape snapshot"
+                    if refresh_after is not None
+                    else "No current ProxyScrape snapshot for the requested filters"
+                )
                 raise ProxySourceError(message) from snapshot.error
-            return snapshot.proxies
+            return snapshot.proxies, snapshot.generation
         finally:
             snapshot.lock.release()
 
@@ -102,12 +115,19 @@ class ProxyPool:
                     continue
 
     def ranked(
-        self, proxies: tuple[Proxy, ...], origin: Origin | None = None, *, prefer_measured: bool = True
+        self,
+        proxies: tuple[Proxy, ...],
+        origin: Origin | None = None,
+        *,
+        prefer_measured: bool = True,
+        untried_only: bool = False,
     ) -> list[Proxy]:
         now = monotonic()
         with self._lock:
             ranked = []
             for proxy in proxies:
+                if untried_only and proxy.url in self._attempted:
+                    continue
                 health = self._health.get((origin, proxy.url)) if origin is not None else None
                 if health is not None and health.blocked_until > now:
                     continue
@@ -122,6 +142,13 @@ class ProxyPool:
                 )
                 ranked.append((rank, proxy))
         return [proxy for _, proxy in sorted(ranked, key=lambda item: item[0])]
+
+    def start_attempt(self, proxy: Proxy, *, untried_only: bool) -> bool:
+        with self._lock:
+            if untried_only and proxy.url in self._attempted:
+                return False
+            self._attempted.add(proxy.url)
+            return True
 
     def record(self, origin: Origin, proxy: Proxy, latency: float | None) -> None:
         key = (origin, proxy.url)
